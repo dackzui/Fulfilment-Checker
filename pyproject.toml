@@ -28,8 +28,8 @@ org = "com.deks"
 product = "Picking Barcode Scanner"
 company = "DEKS"
 copyright = "Copyright (C) 2026 DEKS Industries Pty Ltd"
-build_version = "1.8.30"
-build_number = 48
+build_version = "1.8.31"
+build_number = 49
 
 [tool.flet.app]
 path = "."
