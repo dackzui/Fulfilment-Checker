@@ -23,6 +23,7 @@ class ScannerApp:
         self.page = page
         self.current_view = "home"
         self.history_session_id: int | None = None
+        self.history_key: str | None = None
         self.resume_session_id: int | None = None
         self.admin_username: str | None = None
         self.admin_role: str | None = None
@@ -191,7 +192,7 @@ class ScannerApp:
         self.nav_buttons = {
             "home": nav_button("Home", ft.Icons.HOME, True, lambda _: self.navigate("home")),
             "new_scan": nav_button("New Scan", ft.Icons.QR_CODE_SCANNER, False, lambda _: self.navigate("new_scan")),
-            "history": nav_button("History", ft.Icons.LIST_ALT, False, lambda _: self.navigate("history")),
+            "history": nav_button("History", ft.Icons.LIST_ALT, False, lambda _: self.open_history()),
             "settings": nav_button("Settings", ft.Icons.SETTINGS, False, lambda _: self.navigate("settings")),
         }
         logo = ft.Container(
@@ -522,25 +523,45 @@ class ScannerApp:
             )
         )
 
+    def open_history(self) -> None:
+        """History from the sidebar. Admins start on every session, not the last filter."""
+        if auth.can_search_all_sessions(self.admin_role):
+            self.history_filters = {
+                "sales_order": "",
+                "date_from": "",
+                "date_to": "",
+                "status": "all",
+            }
+        self.navigate("history")
+
     def navigate(
         self,
         view: str,
         *,
         session_id: int | None = None,
+        history_key: str | None = None,
         resume: bool = False,
     ):
         self.current_view = view
         if resume and session_id is not None:
             self.resume_session_id = session_id
             self.history_session_id = None
+            self.history_key = None
+        elif view == "history_detail" and history_key:
+            self.history_key = history_key
+            self.history_session_id = None
+            self.resume_session_id = None
         elif view == "history_detail" and session_id is not None:
             self.history_session_id = session_id
+            self.history_key = None
             self.resume_session_id = None
         elif view == "history":
             self.history_session_id = session_id
+            self.history_key = None
             self.resume_session_id = None
         elif view not in ("history", "history_detail"):
             self.history_session_id = None
+            self.history_key = None
             if not resume:
                 self.resume_session_id = None
 
@@ -599,13 +620,16 @@ class ScannerApp:
             return
         elif view in ("history", "history_detail"):
             try:
-                if view == "history_detail" and self.history_session_id is not None:
+                if view == "history_detail" and (
+                    self.history_key or self.history_session_id is not None
+                ):
                     self.page_body.content = history.build_session_detail(
                         self.page,
                         self.navigate,
                         self.show_snack,
                         self.file_picker,
-                        session_id=self.history_session_id,
+                        session_id=self.history_session_id or 0,
+                        history_key=self.history_key,
                         admin_username=self.admin_username,
                         admin_role=self.admin_role,
                         login_admin=self.login_admin,

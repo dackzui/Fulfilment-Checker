@@ -476,6 +476,11 @@ def can_add_missing_ticket_line(role: str | None) -> bool:
     return role in (ROLE_ADMIN, ROLE_SUPER_ADMIN)
 
 
+def can_search_all_sessions(role: str | None) -> bool:
+    """Admins and Super Admins can search sessions from every tablet."""
+    return role in (ROLE_ADMIN, ROLE_SUPER_ADMIN)
+
+
 def authenticate_ticket_checker(
     username: str, password: str
 ) -> AdminAccount | None:

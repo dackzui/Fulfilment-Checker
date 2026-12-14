@@ -13,6 +13,7 @@ data/device_id.txt
 data/exports/
 data/scanner.db-shm
 data/scanner.db-wal
+data/fleet_session_cache/
 data/dismissed_update.json
 data/startup_err.txt
 data/items.json

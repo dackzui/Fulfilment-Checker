@@ -34,7 +34,7 @@ def _safe_text(value: Any) -> str:
 
 def _ticket_info(session: dict) -> dict[str, str]:
     ticket = session.get("picking_ticket")
-    if ticket:
+    if ticket and not isinstance(ticket, dict):
         return {
             "sales_order_no": ticket.order_number,
             "order_date": ticket.order_date or "—",
@@ -42,12 +42,20 @@ def _ticket_info(session: dict) -> dict[str, str]:
             "ship_to": ticket.ship_to or "—",
             "bill_to": ticket.bill_to or "—",
         }
+    if isinstance(ticket, dict):
+        return {
+            "sales_order_no": ticket.get("order_number") or session.get("sales_order_no") or "—",
+            "order_date": ticket.get("order_date") or session.get("order_date") or "—",
+            "ship_date": ticket.get("ship_date") or session.get("ship_date") or "—",
+            "ship_to": ticket.get("ship_to") or session.get("ship_to") or "—",
+            "bill_to": ticket.get("bill_to") or session.get("bill_to") or "—",
+        }
     return {
-        "sales_order_no": session.get("sales_order_no", "—"),
-        "order_date": "—",
-        "ship_date": "—",
-        "ship_to": "—",
-        "bill_to": "—",
+        "sales_order_no": session.get("sales_order_no") or "—",
+        "order_date": session.get("order_date") or "—",
+        "ship_date": session.get("ship_date") or "—",
+        "ship_to": session.get("ship_to") or "—",
+        "bill_to": session.get("bill_to") or "—",
     }
 
 

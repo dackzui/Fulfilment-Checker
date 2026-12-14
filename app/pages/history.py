@@ -10,6 +10,7 @@ import flet as ft
 
 from app import auth
 from app import database
+from app import fleet_history
 from app.components import muted, section_title, text_input, format_check_when
 from app.database import _parse_display_date
 from app.history_export import (
@@ -230,6 +231,11 @@ def build(
     on_filters_change=None,
 ) -> ft.Control:
     is_admin = bool(admin_username)
+    role = admin_role
+    if admin_username and not role:
+        account = auth.get_account(admin_username)
+        role = account.role if account else None
+    search_all = auth.can_search_all_sessions(role)
     filters = dict(filters or {})
     sales_order = filters.get("sales_order", "")
     date_from = filters.get("date_from", "")
@@ -264,12 +270,86 @@ def build(
             parts.append(f"Status {active['status']}")
         return "; ".join(parts) if parts else "No filters applied"
 
-    sessions = database.search_sessions(
-        sales_order=sales_order,
-        date_from=date_from,
-        date_to=date_to,
-        status=None if status == "all" else status,
-    )
+    shown: dict[str, list] = {"sessions": []}
+
+    def _tag_local(session: dict) -> dict:
+        row = dict(session)
+        row["history_key"] = f"local:{row['id']}"
+        row["remote"] = False
+        row["source_label"] = "This PC"
+        return row
+
+    def _render_sessions(rows: list[dict]) -> None:
+        shown["sessions"] = rows
+        session_column.controls.clear()
+        for session in rows:
+            is_draft = session.get("status") == "draft"
+            subtitle = (
+                f"Checking #{session['id']} · {format_check_when(session)} · "
+                f"Picker: {session['picker_name']}"
+            )
+            source = str(session.get("source_label") or "").strip()
+            if search_all and source:
+                subtitle += f" · {source}"
+            if is_draft:
+                subtitle += " · Draft"
+            history_key = session.get("history_key")
+            if history_key:
+                open_detail = lambda _, key=history_key: navigate(
+                    "history_detail", history_key=key
+                )
+            else:
+                open_detail = lambda _, sid=session["id"]: navigate(
+                    "history_detail", session_id=sid
+                )
+            count_label = (
+                "PDF"
+                if session.get("items_unavailable")
+                else f"{session.get('item_count', 0)} items"
+            )
+            session_column.controls.append(
+                ft.Container(
+                    content=ft.ListTile(
+                        title=ft.Text(
+                            f"Sales Order No: {session['sales_order_no']}",
+                            weight=ft.FontWeight.W_600,
+                            font_family=FONT_FAMILY,
+                            size=14,
+                        ),
+                        subtitle=muted(subtitle),
+                        trailing=ft.Row(
+                            [
+                                ft.Text(
+                                    count_label,
+                                    size=12,
+                                    color="#FB8C00" if is_draft else TEXT,
+                                    font_family=FONT_FAMILY,
+                                ),
+                                ft.Icon(ft.Icons.CHEVRON_RIGHT, color=PRIMARY, size=22),
+                            ],
+                            spacing=8,
+                            tight=True,
+                        ),
+                        on_click=open_detail,
+                    ),
+                    bgcolor=ft.Colors.WHITE,
+                    border_radius=6,
+                )
+            )
+        if not rows:
+            session_column.controls.append(muted(_empty_history_message()))
+
+    def _empty_history_message() -> str:
+        if not search_all:
+            return "No sessions match your filters."
+        pool = shown.get("pool") or []
+        if not pool:
+            return "No sessions found on this PC or in tablet backups."
+        span = fleet_history.date_span(pool)
+        extra = f" ({span})" if span else ""
+        return (
+            f"No sessions match your filters. {len(pool)} session(s) are available{extra}."
+        )
 
     require_admin = _admin_helpers(
         page,
@@ -282,46 +362,102 @@ def build(
     )
 
     session_column = ft.Column(spacing=10, scroll=ft.ScrollMode.AUTO)
-    for session in sessions:
-        is_draft = session.get("status") == "draft"
-        subtitle = f"Checking #{session['id']} · {format_check_when(session)} · Picker: {session['picker_name']}"
-        if is_draft:
-            subtitle += " · Draft"
-        session_column.controls.append(
-            ft.Container(
-                content=ft.ListTile(
-                    title=ft.Text(
-                        f"Sales Order No: {session['sales_order_no']}",
-                        weight=ft.FontWeight.W_600,
-                        font_family=FONT_FAMILY,
-                        size=14,
-                    ),
-                    subtitle=muted(subtitle),
-                    trailing=ft.Row(
-                        [
-                            ft.Text(
-                                f"{session.get('item_count', 0)} items",
-                                size=12,
-                                color="#FB8C00" if is_draft else TEXT,
-                                font_family=FONT_FAMILY,
-                            ),
-                            ft.Icon(ft.Icons.CHEVRON_RIGHT, color=PRIMARY, size=22),
-                        ],
-                        spacing=8,
-                        tight=True,
-                    ),
-                    on_click=lambda _, sid=session["id"]: navigate("history_detail", session_id=sid),
-                ),
-                bgcolor=ft.Colors.WHITE,
-                border_radius=6,
-            )
+    fleet_status = muted("")
+
+    def _local_rows(*, filtered: bool) -> list[dict]:
+        rows = database.search_sessions(
+            sales_order=sales_order if filtered else "",
+            date_from=date_from if filtered else "",
+            date_to=date_to if filtered else "",
+            status=None if (not filtered or status == "all") else status,
         )
-    if not sessions:
-        session_column.controls.append(muted("No sessions match your filters."))
+        return [_tag_local(row) for row in rows]
+
+    if search_all:
+        fleet_status.value = "Loading sessions from all tablets…"
+        session_column.controls.append(muted("Loading sessions from all tablets…"))
+        load_token = object()
+        page._history_fleet_token = load_token
+
+        def _load_fleet() -> None:
+            note = ""
+            fleet_rows: list[dict] = []
+            try:
+                fleet_rows, note = fleet_history.load_fleet_sessions()
+            except Exception as exc:
+                note = str(exc)
+            try:
+                local_rows = _local_rows(filtered=False)
+            except Exception as exc:
+                local_rows = []
+                note = f"{note} {exc}".strip()
+
+            def apply() -> None:
+                if getattr(page, "_history_fleet_token", None) is not load_token:
+                    return
+                local_ids = {row["id"] for row in local_rows}
+                try:
+                    from app import firebase_presence
+
+                    this_device = firebase_presence.get_device_id()
+                except Exception:
+                    this_device = ""
+                pool = list(local_rows)
+                for row in fleet_rows:
+                    if (
+                        this_device
+                        and row.get("source_device_id") == this_device
+                        and row.get("id") in local_ids
+                    ):
+                        continue
+                    pool.append(row)
+                shown["pool"] = pool
+                active = current_filters()
+                visible = fleet_history.filter_sessions(
+                    pool,
+                    sales_order=active["sales_order"],
+                    date_from=active["date_from"],
+                    date_to=active["date_to"],
+                    status=active["status"],
+                )
+                devices = {
+                    str(row.get("source_label") or "")
+                    for row in pool
+                    if row.get("remote")
+                }
+                summary = (
+                    f"Showing {len(visible)} of {len(pool)} sessions"
+                    f" from this PC and {len(devices)} tablet backup(s)."
+                )
+                if note:
+                    summary = f"{summary} {note}"
+                fleet_status.value = summary
+                _render_sessions(visible)
+                try:
+                    page.update()
+                except Exception:
+                    pass
+
+            apply()
+
+        page.run_thread(_load_fleet)
+    else:
+        _render_sessions(_local_rows(filtered=True))
 
     def apply_filters(_=None):
         if on_filters_change:
             on_filters_change(current_filters())
+        navigate("history")
+
+    def show_all_sessions(_=None):
+        cleared = {
+            "sales_order": "",
+            "date_from": "",
+            "date_to": "",
+            "status": "all",
+        }
+        if on_filters_change:
+            on_filters_change(cleared)
         navigate("history")
 
     def set_status(value: str):
@@ -344,7 +480,11 @@ def build(
             ft.AlertDialog(
                 modal=True,
                 title=ft.Text("Clear All History"),
-                content=ft.Text("Delete all scan history? This cannot be undone."),
+                content=ft.Text(
+                    "Delete scan history stored on this PC? Tablet backups are not removed."
+                    if search_all
+                    else "Delete all scan history? This cannot be undone."
+                ),
                 actions=[
                     ft.TextButton("Cancel", on_click=lambda _: page.pop_dialog()),
                     ft.TextButton("Delete All", on_click=confirm_clear),
@@ -353,14 +493,17 @@ def build(
         )
 
     async def export_filtered_report(_=None):
-        active = current_filters()
-        rows = database.search_sessions(
-            sales_order=active["sales_order"],
-            date_from=active["date_from"],
-            date_to=active["date_to"],
-            status=None if active["status"] == "all" else active["status"],
-        )
-        full_sessions = database.get_sessions_with_items([s["id"] for s in rows])
+        if search_all:
+            full_sessions = list(shown.get("sessions") or [])
+        else:
+            active = current_filters()
+            rows = database.search_sessions(
+                sales_order=active["sales_order"],
+                date_from=active["date_from"],
+                date_to=active["date_to"],
+                status=None if active["status"] == "all" else active["status"],
+            )
+            full_sessions = database.get_sessions_with_items([s["id"] for s in rows])
         if not full_sessions:
             show_snack("No sessions to export for the current filters.", error=True)
             return
@@ -410,7 +553,7 @@ def build(
                 ),
                 ft.TextButton("Logout", on_click=lambda _: (logout_admin(), navigate("history"))),
                 ft.OutlinedButton(
-                    "Clear All History",
+                    "Clear This PC" if search_all else "Clear All History",
                     icon=ft.Icons.DELETE_FOREVER,
                     on_click=require_admin(clear_all_history),
                 ),
@@ -451,6 +594,12 @@ def build(
                             color=ft.Colors.WHITE,
                             on_click=apply_filters,
                         ),
+                        ft.OutlinedButton(
+                            "Show all",
+                            height=MIN_TOUCH,
+                            visible=search_all,
+                            on_click=show_all_sessions,
+                        ),
                     ],
                     spacing=12,
                     wrap=True,
@@ -471,6 +620,7 @@ def build(
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
                 muted(filter_summary_text()),
+                fleet_status,
             ],
             spacing=16,
             tight=True,
@@ -503,7 +653,11 @@ def build(
         content=ft.Column(
             [
                 section_title("History"),
-                muted("Search, filter, and export picking verification sessions"),
+                muted(
+                    "Search every tablet backup plus this PC"
+                    if search_all
+                    else "Search, filter, and export picking verification sessions"
+                ),
                 toolbar,
                 sessions_panel,
             ],
@@ -524,6 +678,7 @@ def build_session_detail(
     file_picker: ft.FilePicker,
     session_id: int,
     *,
+    history_key: str | None = None,
     admin_username: str | None = None,
     admin_role: str | None = None,
     login_admin=None,
@@ -531,8 +686,13 @@ def build_session_detail(
     queue_admin_action=None,
 ) -> ft.Control:
     is_admin = bool(admin_username)
-    session = database.get_session(session_id)
+    if history_key:
+        session = fleet_history.get_cached_session(history_key)
+    else:
+        session = database.get_session(session_id)
     list_height = _detail_list_height(page)
+    remote = bool(session and session.get("remote"))
+    detail_kwargs = {"history_key": history_key} if history_key else {"session_id": session_id}
 
     require_admin = _admin_helpers(
         page,
@@ -541,21 +701,23 @@ def build_session_detail(
         is_admin=is_admin,
         login_admin=login_admin,
         queue_admin_action=queue_admin_action,
-        on_after_login=lambda: navigate("history_detail", session_id=session_id),
+        on_after_login=lambda: navigate("history_detail", **detail_kwargs),
     )
 
     def delete_session(_=None):
+        target_id = int(session["id"]) if session else int(session_id)
+
         def confirm_delete(_=None):
-            database.delete_session(session_id)
+            database.delete_session(target_id)
             page.pop_dialog()
-            show_snack(f"Checking #{session_id} deleted.")
+            show_snack(f"Checking #{target_id} deleted.")
             navigate("history")
 
         page.show_dialog(
             ft.AlertDialog(
                 modal=True,
                 title=ft.Text("Delete Session"),
-                content=ft.Text(f"Delete checking #{session_id}? This cannot be undone."),
+                content=ft.Text(f"Delete checking #{target_id}? This cannot be undone."),
                 actions=[
                     ft.TextButton("Cancel", on_click=lambda _: page.pop_dialog()),
                     ft.TextButton("Delete", on_click=confirm_delete),
@@ -609,7 +771,7 @@ def build_session_detail(
         session,
         navigate,
         is_admin=is_admin,
-        on_delete=delete_session,
+        on_delete=None if remote else delete_session,
         on_export=export_session,
         require_admin=require_admin,
         items_list_height=list_height,
@@ -624,7 +786,10 @@ def build_session_detail(
             )
         )
         admin_bar.append(
-            ft.TextButton("Logout", on_click=lambda _: (logout_admin(), navigate("history_detail", session_id=session_id)))
+            ft.TextButton(
+                "Logout",
+                on_click=lambda _: (logout_admin(), navigate("history_detail", **detail_kwargs)),
+            )
         )
 
     return ft.Container(
@@ -639,7 +804,7 @@ def build_session_detail(
                             on_click=lambda _: navigate("history"),
                         ),
                         ft.Text(
-                            f"Checking #{session_id}",
+                            f"Checking #{session.get('id', session_id) if session else session_id}",
                             size=22,
                             weight=ft.FontWeight.BOLD,
                             font_family=FONT_FAMILY,
@@ -683,10 +848,10 @@ def _ticket_details(session: dict) -> dict[str, str]:
         }
     return {
         "sales_order_no": session.get("sales_order_no", "—"),
-        "order_date": "—",
-        "ship_date": "—",
-        "ship_to": "—",
-        "bill_to": "—",
+        "order_date": session.get("order_date") or "—",
+        "ship_date": session.get("ship_date") or "—",
+        "ship_to": session.get("ship_to") or "—",
+        "bill_to": session.get("bill_to") or "—",
     }
 
 
@@ -807,7 +972,7 @@ def _build_detail(
     ticket = _ticket_details(session)
 
     actions = ft.Row(spacing=10, wrap=True)
-    if is_draft:
+    if is_draft and not session.get("remote"):
         actions.controls.append(
             ft.Button(
                 "Resume",
@@ -824,7 +989,7 @@ def _build_detail(
             on_click=lambda _: page.run_task(on_export),
         )
     )
-    if is_admin:
+    if is_admin and on_delete is not None:
         actions.controls.append(
             ft.OutlinedButton(
                 "Delete Session",
@@ -881,7 +1046,11 @@ def _build_detail(
                 f"Picker: {session['picker_name']} · User: {session['checker_name']} · "
                 f"Checked: {format_check_when(session)} · Boxes: {session.get('no_of_boxes') or '—'}"
             ),
-            muted(f"{len(grouped_items)} product(s) · {len(items)} scan(s)"),
+            muted(
+                f"From {session.get('source_label')}. This backup is a PDF report, so line items stay in that file."
+                if session.get("items_unavailable")
+                else f"{len(grouped_items)} product(s) · {len(items)} scan(s)"
+            ),
             ft.Row(
                 [
                     _status_badge("Picking Correct", bool(session.get("picking_correct"))),

@@ -38,6 +38,7 @@ exclude = [
     ".venv",
     "__pycache__",
     "data/scanner.db",
+    "data/fleet_session_cache",
     "data/admins.json",
     "data/cloud_credentials.json",
     "data/cloud_tokens",
